@@ -1,8 +1,37 @@
+﻿# Environment & Secrets
 .env
-.venv/
-__pycache__/
-*.pyc
-data/*.db
+.env.local
 .streamlit/secrets.toml
 
+# Virtual Environment
+.venv/
+venv/
+ENV/
+
+# Python cache & compiled binaries
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# SQLite Database & local storage
+data/*.db
+data/*.sqlite
+data/*.sqlite3
+*.db-journal
+
+# Logs & temp files
+*.log
+tmp/
+temp/
+patient_uploads/
+
+# Exclude local sample reports containing real patient data
 sample_reports/
+sample_reports/*
+
+# Explicitly track essential deployment & testing assets
+!packages.txt
+!demo_assets/
+!demo_assets/**
+!demo_assets/prescriptions/*

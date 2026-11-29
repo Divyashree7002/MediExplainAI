@@ -26,7 +26,9 @@ LANGUAGE_REGISTRY: Dict[str, Dict[str, str]] = {
     "Korean": {"code": "ko", "name": "Korean", "native": "한국어", "voice": "ko-KR"},
     "Portuguese": {"code": "pt", "name": "Portuguese", "native": "Português", "voice": "pt-BR"},
     "Russian": {"code": "ru", "name": "Russian", "native": "Русский", "voice": "ru-RU"},
-    "Indonesian": {"code": "id", "name": "Indonesian", "native": "Bahasa Indonesia", "voice": "id-ID"}
+    "Indonesian": {"code": "id", "name": "Indonesian", "native": "Bahasa Indonesia", "voice": "id-ID"},
+    "Italian": {"code": "it", "name": "Italian", "native": "Italiano", "voice": "it-IT"},
+    "Turkish": {"code": "tr", "name": "Turkish", "native": "Türkçe", "voice": "tr-TR"}
 }
 
 def detect_language(text: str) -> str:

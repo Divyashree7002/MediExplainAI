@@ -36,11 +36,13 @@ from services.gemini_vision_service import (
     get_gemini_api_key,
     is_gemini_configured,
     convert_upload_to_images,
-    analyze_prescription_with_gemini
+    analyze_prescription_with_gemini,
+    analyze_handwritten_lab_report_with_gemini,
+    analyze_medical_document_with_gemini
 )
 from services.document_classifier import classify_medical_document, DOCUMENT_CATEGORIES
 from services.prescription_parser import parse_prescription_text
-from services.tesseract_config import configure_tesseract, tesseract_status, is_ready as tesseract_ready
+from services.tesseract_config import configure_tesseract, tesseract_status, is_tesseract_available
 from services.multilingual_service import (
     LANGUAGE_REGISTRY,
     detect_language,
@@ -410,6 +412,8 @@ if "gemini_prescription_result" not in st.session_state:
     st.session_state.gemini_prescription_result = None
 if "custom_gemini_api_key" not in st.session_state:
     st.session_state.custom_gemini_api_key = ""
+if "selected_preset_name" not in st.session_state:
+    st.session_state.selected_preset_name = None
 
 # Sidebar Navigation & System Health
 with st.sidebar:
@@ -469,6 +473,7 @@ with st.sidebar:
     # System Status Widget
     history = list_reports()
     has_gemini = is_gemini_configured()
+    tess_ready, tess_msg = configure_tesseract()
 
     st.markdown(f"""
     <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 14px; padding: 14px; margin-bottom: 14px;">
@@ -479,8 +484,8 @@ with st.sidebar:
         </div>
         <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
             <span style="font-size: 0.8rem; color: #334155;">Tesseract OCR:</span>
-            <span style="font-size: 0.8rem; font-weight: 700; color: {'#10b981' if tesseract_ready else '#ef4444'};">
-                {'● v5.5.3 Online' if tesseract_ready else '○ Offline'}
+            <span style="font-size: 0.8rem; font-weight: 700; color: {'#10b981' if tess_ready else '#ef4444'};" title="{tess_msg}">
+                {'● Online' if tess_ready else '○ Offline'}
             </span>
         </div>
         <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
@@ -761,7 +766,10 @@ elif page == "Upload & OCR":
                         validated_df = validate_results(parsed_df)
                         st.session_state.results = validated_df
                         st.session_state.report_id = None
-                        st.success(f"Successfully processed with {method}! Identified {len(validated_df)} parameters.")
+                        if len(validated_df) > 0:
+                            st.success(f"Successfully processed with {method}! Identified {len(validated_df)} parameters.")
+                        else:
+                            st.warning(f"OCR processed with {method}. Extracted raw document text, but no standard tabular parameters were automatically matched. You can inspect the extracted text below and add parameters in the table.")
                         st.rerun()
                     except Exception as ex:
                         st.error(f"OCR Pipeline Error: {ex}")
@@ -788,6 +796,11 @@ elif page == "Upload & OCR":
                 st.rerun()
         st.markdown('</div>', unsafe_allow_html=True)
 
+    # Show Raw Extracted Text Expander
+    if st.session_state.get("raw_text"):
+        with st.expander("📄 View Raw OCR Extracted Text", expanded=st.session_state.results is not None and st.session_state.results.empty):
+            st.text_area("Extracted OCR Text:", value=st.session_state.raw_text, height=180, disabled=True, key="raw_ocr_viewer")
+
     # Active Results Review & Data Editor
     if st.session_state.results is not None:
         st.markdown("""
@@ -802,6 +815,10 @@ elif page == "Upload & OCR":
         """, unsafe_allow_html=True)
 
         results_df = st.session_state.results
+        if results_df.empty:
+            st.info("ℹ️ No parameters were extracted automatically. Use the table below to add parameters or adjust existing rows.")
+            results_df = pd.DataFrame(columns=["test_name", "category", "value", "unit", "reference_range", "status", "confidence"])
+
         edited_df = st.data_editor(
             results_df,
             num_rows="dynamic",
@@ -809,7 +826,7 @@ elif page == "Upload & OCR":
             key="clinical_data_editor"
         )
 
-        if not edited_df.empty:
+        if not edited_df.empty and any(edited_df["test_name"].astype(str).str.strip()):
             validated_edited = validate_results(edited_df.copy())
             st.session_state.results = validated_edited
             render_metrics_summary(validated_edited)
@@ -865,12 +882,14 @@ elif page == "Handwritten OCR":
 
         active_img = None
         doc_source_name = None
+        preset_name = st.session_state.get("selected_preset_name")
 
         if hw_file:
             doc_source_name = hw_file.name
-            # Reset old analysis state if file changed
-            if st.session_state.get("last_hw_filename") != hw_file.name:
+            # If user uploaded a new manual file, clear preset selection
+            if st.session_state.get("last_hw_filename") != hw_file.name or st.session_state.get("selected_preset_name") is not None:
                 st.session_state.last_hw_filename = hw_file.name
+                st.session_state.selected_preset_name = None
                 st.session_state.gemini_prescription_result = None
                 st.session_state.prescription_data = None
                 st.session_state.hw_extracted = None
@@ -890,54 +909,104 @@ elif page == "Handwritten OCR":
 
                 st.session_state.handwritten_img = active_img
 
-        # Quick preset buttons to test user's actual prescription images directly
-        st.markdown("<div style='margin-top:10px; font-size:0.78rem; font-weight:700; color:#64748b;'>⚡ Or Test with Patient Prescription Presets:</div>", unsafe_allow_html=True)
+        # Quick preset buttons to test with synthetic demo documents (cloud-safe & private)
+        st.markdown("<div style='margin-top:10px; font-size:0.78rem; font-weight:700; color:#64748b;'>⚡ Or Test with Synthetic Demo Prescriptions:</div>", unsafe_allow_html=True)
         qp_col1, qp_col2, qp_col3 = st.columns(3)
-        sample_paths = {
-            "sai": ROOT / "sample_reports" / "Hand written report.jpg",
-            "riverside": ROOT / "sample_reports" / "download.jpg",
-            "amox": ROOT / "sample_reports" / "images.jpg"
+        demo_presets = {
+            "sai": {
+                "label": "Sai Clinic (Demo)",
+                "filename": "sai_clinic_demo.png",
+                "preset_name": "Sai Health Clinic (Synthetic Demo)",
+                "path": ROOT / "demo_assets" / "prescriptions" / "sai_clinic_demo.png"
+            },
+            "riverside": {
+                "label": "Riverside Practice (Demo)",
+                "filename": "riverside_practice_demo.png",
+                "preset_name": "Riverside Family Practice (Synthetic Demo)",
+                "path": ROOT / "demo_assets" / "prescriptions" / "riverside_practice_demo.png"
+            },
+            "amox": {
+                "label": "Amoxicillin Note (Demo)",
+                "filename": "amoxicillin_note_demo.png",
+                "preset_name": "Amoxicillin Clinical Note (Synthetic Demo)",
+                "path": ROOT / "demo_assets" / "prescriptions" / "amoxicillin_note_demo.png"
+            }
         }
+
         with qp_col1:
-            if st.button("Sai Clinic (Handwritten)", use_container_width=True, key="btn_sai_sample"):
-                if sample_paths["sai"].exists():
-                    active_img = Image.open(sample_paths["sai"]).convert("RGB")
-                    st.session_state.handwritten_img = active_img
-                    st.session_state.last_hw_filename = "Hand written report.jpg"
-                    st.session_state.gemini_prescription_result = None
-                    st.session_state.prescription_data = None
-                    st.session_state.hw_extracted = None
-                    doc_source_name = "Hand written report.jpg"
-                    st.rerun()
+            if st.button("Sai Clinic", use_container_width=True, key="btn_sai_sample", help="Load synthetic demo prescription: Sai Health Clinic"):
+                info = demo_presets["sai"]
+                if info["path"].exists():
+                    with open(info["path"], "rb") as f:
+                        file_bytes = f.read()
+                    imgs = convert_upload_to_images(file_bytes, info["filename"])
+                    if imgs:
+                        st.session_state.handwritten_img = imgs[0]
+                        st.session_state.last_hw_filename = info["filename"]
+                        st.session_state.selected_preset_name = info["preset_name"]
+                        st.session_state.gemini_prescription_result = None
+                        st.session_state.prescription_data = None
+                        st.session_state.hw_extracted = None
+                        st.rerun()
+                else:
+                    st.error(f"Demo file not found at {info['path']}")
+
         with qp_col2:
-            if st.button("Riverside Practice", use_container_width=True, key="btn_riverside_sample"):
-                if sample_paths["riverside"].exists():
-                    active_img = Image.open(sample_paths["riverside"]).convert("RGB")
-                    st.session_state.handwritten_img = active_img
-                    st.session_state.last_hw_filename = "download.jpg"
-                    st.session_state.gemini_prescription_result = None
-                    st.session_state.prescription_data = None
-                    st.session_state.hw_extracted = None
-                    doc_source_name = "download.jpg"
-                    st.rerun()
+            if st.button("Riverside Practice", use_container_width=True, key="btn_riverside_sample", help="Load synthetic demo prescription: Riverside Family Practice"):
+                info = demo_presets["riverside"]
+                if info["path"].exists():
+                    with open(info["path"], "rb") as f:
+                        file_bytes = f.read()
+                    imgs = convert_upload_to_images(file_bytes, info["filename"])
+                    if imgs:
+                        st.session_state.handwritten_img = imgs[0]
+                        st.session_state.last_hw_filename = info["filename"]
+                        st.session_state.selected_preset_name = info["preset_name"]
+                        st.session_state.gemini_prescription_result = None
+                        st.session_state.prescription_data = None
+                        st.session_state.hw_extracted = None
+                        st.rerun()
+                else:
+                    st.error(f"Demo file not found at {info['path']}")
+
         with qp_col3:
-            if st.button("Amoxicillin Note", use_container_width=True, key="btn_amox_sample"):
-                if sample_paths["amox"].exists():
-                    active_img = Image.open(sample_paths["amox"]).convert("RGB")
-                    st.session_state.handwritten_img = active_img
-                    st.session_state.last_hw_filename = "images.jpg"
-                    st.session_state.gemini_prescription_result = None
-                    st.session_state.prescription_data = None
-                    st.session_state.hw_extracted = None
-                    doc_source_name = "images.jpg"
-                    st.rerun()
+            if st.button("Amoxicillin Note", use_container_width=True, key="btn_amox_sample", help="Load synthetic demo prescription: Amoxicillin Clinical Note"):
+                info = demo_presets["amox"]
+                if info["path"].exists():
+                    with open(info["path"], "rb") as f:
+                        file_bytes = f.read()
+                    imgs = convert_upload_to_images(file_bytes, info["filename"])
+                    if imgs:
+                        st.session_state.handwritten_img = imgs[0]
+                        st.session_state.last_hw_filename = info["filename"]
+                        st.session_state.selected_preset_name = info["preset_name"]
+                        st.session_state.gemini_prescription_result = None
+                        st.session_state.prescription_data = None
+                        st.session_state.hw_extracted = None
+                        st.rerun()
+                else:
+                    st.error(f"Demo file not found at {info['path']}")
 
         # If image is loaded from file uploader or preset
         if active_img is None and st.session_state.get("handwritten_img") is not None:
             active_img = st.session_state.handwritten_img
             doc_source_name = st.session_state.get("last_hw_filename", "Prescription Document")
+            preset_name = st.session_state.get("selected_preset_name")
 
         if active_img is not None:
+            # Metadata badge identifying document source and preset name
+            preset_badge = (
+                f'<span style="background:#e0f2fe; color:#0369a1; padding:3px 10px; border-radius:6px; font-weight:700; font-size:0.75rem;">Preset: {preset_name}</span>'
+                if preset_name
+                else '<span style="background:#f1f5f9; color:#475569; padding:3px 10px; border-radius:6px; font-weight:700; font-size:0.75rem;">Source: Uploaded Document</span>'
+            )
+            st.markdown(f"""
+            <div style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:10px; padding:8px 12px; margin-top:12px; margin-bottom:8px; display:flex; justify-content:space-between; align-items:center;">
+                <span style="font-size:0.82rem; color:#1e293b; font-weight:700;">📄 {doc_source_name or 'Prescription Document'}</span>
+                {preset_badge}
+            </div>
+            """, unsafe_allow_html=True)
+
             # Visual preview (pure original image)
             st.image(active_img, caption=f"Document Preview: {doc_source_name or 'Prescription Image'}", use_container_width=True)
 
@@ -994,30 +1063,40 @@ elif page == "Handwritten OCR":
                 </div>
                 """, unsafe_allow_html=True)
 
+            st.markdown("<div style='margin-top:10px;'></div>", unsafe_allow_html=True)
+            hw_mode = st.radio(
+                "📋 Target Document Recognition Mode:",
+                ["Auto-Detect", "Handwritten Medical Prescription", "Handwritten Laboratory Report"],
+                horizontal=True,
+                help="Select target clinical document type or let AI auto-detect.",
+                key="hw_recognition_mode"
+            )
+
             st.write("")
-            if st.button("🚀 Analyze Prescription with Gemini Vision", type="primary", use_container_width=True):
+            if st.button("🚀 Analyze Document with Gemini Vision", type="primary", use_container_width=True):
                 with st.spinner("Executing direct Gemini Multimodal Vision API call on attached image..."):
                     # Wipe any old Tesseract or cached extraction
                     st.session_state.hw_extracted = None
                     st.session_state.raw_text = ""
                     
-                    # Direct Multimodal Gemini Vision call with active language
+                    # Direct Multimodal Gemini Vision call with active language & mode
                     active_rx_lang = st.session_state.get("app_language", "English")
-                    rx_result = analyze_prescription_with_gemini(active_img, language=active_rx_lang)
-                    st.session_state.gemini_prescription_result = rx_result
-                    st.session_state.filename = doc_source_name or "handwritten_prescription"
-                    if rx_result.get("success"):
-                        data_res = rx_result.get("data", {})
-                        st.session_state.prescription_data = data_res
+                    doc_result = analyze_medical_document_with_gemini(active_img, doc_type=hw_mode, language=active_rx_lang)
+                    st.session_state.gemini_prescription_result = doc_result
+                    st.session_state.filename = doc_source_name or "handwritten_document"
+                    if doc_result.get("success"):
+                        data_res = doc_result.get("data", {})
                         st.session_state.raw_text = data_res.get("extracted_text", "")
-                        st.session_state.ocr_method = rx_result.get("model_used", "Google Gemini Vision")
+                        st.session_state.ocr_method = doc_result.get("model_used", "Google Gemini Vision")
+                        if "medications" in data_res:
+                            st.session_state.prescription_data = data_res
                     st.rerun()
 
         st.markdown('</div>', unsafe_allow_html=True)
 
     with hw_col2:
         st.markdown('<div class="glass-panel">', unsafe_allow_html=True)
-        st.markdown('<div class="section-title"><span>🔬</span> Multimodal Transcription & Clinical Regimen</div>', unsafe_allow_html=True)
+        st.markdown('<div class="section-title"><span>🔬</span> Multimodal Transcription & Clinical Parameters</div>', unsafe_allow_html=True)
 
         if st.session_state.gemini_prescription_result:
             res = st.session_state.gemini_prescription_result
@@ -1030,7 +1109,7 @@ elif page == "Handwritten OCR":
             err_val = diag.get("error") or res.get("details") or res.get("message")
             raw_gemini_resp = diag.get("raw_response") or res.get("raw_response") or res.get("raw_json", "")
 
-            # 1. Visible Diagnostic Information Panel (as requested)
+            # 1. Visible Diagnostic Information Panel
             st.markdown(f"""
             <div style="background:#f8fafc; border:1px solid #cbd5e1; border-radius:12px; padding:14px 18px; margin-bottom:16px; font-size:0.83rem;">
                 <div style="font-weight:800; color:#0f2942; font-size:0.92rem; margin-bottom:8px; display:flex; justify-content:space-between; align-items:center;">
@@ -1045,6 +1124,7 @@ elif page == "Handwritten OCR":
                     <div>• <b>Image Attached:</b> <b>{img_attached}</b> <span style="font-size:0.75rem; color:#64748b;">({img_dims})</span></div>
                     <div>• <b>API Response Status:</b> <b>{api_status}</b></div>
                     <div>• <b>Response Language:</b> <b>{get_language_native_name(res.get('language_applied', st.session_state.get('app_language', 'English')))}</b></div>
+                    <div>• <b>Document Mode:</b> <b>{res.get('mode_used', 'Medical Document')}</b></div>
                 </div>
                 {f'<div style="margin-top:8px; color:#b91c1c; font-size:0.78rem;">• <b>API Error:</b> <code>{err_val}</code></div>' if not res.get("success") else ''}
             </div>
@@ -1078,16 +1158,20 @@ elif page == "Handwritten OCR":
             else:
                 data = res.get("data", {})
                 model_used = res.get("model_used", "Google Gemini Vision")
-                doc_type = data.get("document_type", "Medical Prescription")
+                doc_type = data.get("document_type", "Medical Document")
                 raw_extracted_text = data.get("extracted_text", "")
-                medications = data.get("medications", [])
-                doc_info = data.get("doctor_information", {})
                 patient_info = data.get("patient_information", {})
                 uncertain_fields = data.get("uncertain_fields", [])
                 unreadable_content = data.get("unreadable_content", [])
+                active_rx_display = get_language_native_name(res.get('language_applied', st.session_state.get('app_language', 'English')))
+
+                is_lab_doc = (
+                    res.get("mode_used") == "Handwritten Laboratory Report"
+                    or bool(data.get("laboratory_parameters"))
+                    or "laboratory" in str(doc_type).lower()
+                )
 
                 # Header Badges
-                active_rx_display = get_language_native_name(res.get('language_applied', st.session_state.get('app_language', 'English')))
                 st.markdown(f"""
                 <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
                     <span class="badge-normal" style="background:#e0f2fe; color:#0369a1; border:1px solid #bae6fd;">{model_used}</span>
@@ -1100,41 +1184,53 @@ elif page == "Handwritten OCR":
                 if pt_guidance:
                     st.markdown(f"""
                     <div style="background:#eff6ff; border:1px solid #bfdbfe; border-radius:10px; padding:12px 16px; margin-bottom:14px; font-size:0.86rem; color:#1e40af;">
-                        <b>📋 Patient Medication Guidance ({active_rx_display}):</b><br/>
+                        <b>📋 Patient Guidance ({active_rx_display}):</b><br/>
                         {pt_guidance}
                     </div>
                     """, unsafe_allow_html=True)
 
-                # Prescriber & Patient Metadata Cards
-                c_doc, c_pt = st.columns(2)
-                with c_doc:
+                # Patient & Clinician Metadata
+                if is_lab_doc:
                     st.markdown(f"""
-                    <div style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:10px; padding:10px 14px; font-size:0.82rem; line-height:1.5;">
-                        <b>👨‍⚕️ Prescriber Info:</b><br/>
-                        • Doctor: <b>{doc_info.get('name', 'Not specified')}</b><br/>
-                        • Qualification: {doc_info.get('qualification', '-')}<br/>
-                        • Reg No: {doc_info.get('registration_number', '-')}<br/>
-                        • Clinic / Hospital: {doc_info.get('clinic_or_hospital', '-')}<br/>
-                        • Date: {doc_info.get('date', '-')}
+                    <div style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:10px; padding:10px 14px; font-size:0.82rem; line-height:1.5; margin-bottom:12px;">
+                        <b>👤 Patient / Sample Information:</b><br/>
+                        • Name: <b>{patient_info.get('name', 'Not specified')}</b> &nbsp;|&nbsp;
+                        Age: {patient_info.get('age', '-')} &nbsp;|&nbsp;
+                        Gender: {patient_info.get('gender', '-')} &nbsp;|&nbsp;
+                        Specimen Date: {patient_info.get('specimen_date', '-')}
                     </div>
                     """, unsafe_allow_html=True)
-                with c_pt:
-                    st.markdown(f"""
-                    <div style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:10px; padding:10px 14px; font-size:0.82rem; line-height:1.5;">
-                        <b>👤 Patient Info:</b><br/>
-                        • Name: <b>{patient_info.get('name', 'Not specified')}</b><br/>
-                        • Age: {patient_info.get('age', '-')}<br/>
-                        • Gender: {patient_info.get('gender', '-')}<br/>
-                        • Contact: {doc_info.get('contact', '-')}
-                    </div>
-                    """, unsafe_allow_html=True)
+                else:
+                    doc_info = data.get("doctor_information", {})
+                    c_doc, c_pt = st.columns(2)
+                    with c_doc:
+                        st.markdown(f"""
+                        <div style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:10px; padding:10px 14px; font-size:0.82rem; line-height:1.5;">
+                            <b>👨‍⚕️ Prescriber Info:</b><br/>
+                            • Doctor: <b>{doc_info.get('name', 'Not specified')}</b><br/>
+                            • Qualification: {doc_info.get('qualification', '-')}<br/>
+                            • Reg No: {doc_info.get('registration_number', '-')}<br/>
+                            • Clinic / Hospital: {doc_info.get('clinic_or_hospital', '-')}<br/>
+                            • Date: {doc_info.get('date', '-')}
+                        </div>
+                        """, unsafe_allow_html=True)
+                    with c_pt:
+                        st.markdown(f"""
+                        <div style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:10px; padding:10px 14px; font-size:0.82rem; line-height:1.5;">
+                            <b>👤 Patient Info:</b><br/>
+                            • Name: <b>{patient_info.get('name', 'Not specified')}</b><br/>
+                            • Age: {patient_info.get('age', '-')}<br/>
+                            • Gender: {patient_info.get('gender', '-')}<br/>
+                            • Contact: {doc_info.get('contact', '-')}
+                        </div>
+                        """, unsafe_allow_html=True)
 
                 # Uncertain Fields & Unreadable Content Callouts
                 if uncertain_fields or unreadable_content:
                     st.markdown("""
                     <div style="background:#fffbeb; border:1px solid #fde68a; border-radius:10px; padding:10px 14px; margin-top:12px; margin-bottom:12px; font-size:0.82rem; color:#92400e;">
                         <b>⚠️ Unclear / Ambiguous Handwriting Detected:</b><br/>
-                        Strict safety rule: Ambiguous text has been preserved without automated guessing. Manual pharmacist verification is required.
+                        Strict safety rule: Ambiguous text has been preserved without automated guessing. Manual verification is required.
                     </div>
                     """, unsafe_allow_html=True)
 
@@ -1157,80 +1253,149 @@ elif page == "Handwritten OCR":
                         </div>
                         """, unsafe_allow_html=True)
 
-                # Tabs for Clinical Regimen, Full Text, and Raw JSON
-                tab_regimen, tab_fulltext, tab_json = st.tabs([
-                    "💊 Structured Medication Regimen",
-                    "📝 AI-Extracted Full Text",
-                    "{ } Raw JSON Response"
-                ])
+                # =============================================================
+                # VIEW A: LABORATORY REPORT PARAMETERS
+                # =============================================================
+                if is_lab_doc:
+                    tab_lab_params, tab_fulltext, tab_json = st.tabs([
+                        "🧪 Structured Laboratory Tests",
+                        "📝 AI-Extracted Full Text",
+                        "{ } Raw JSON Response"
+                    ])
 
-                with tab_regimen:
-                    st.caption("Inspect and calibrate extracted medications. You can edit cells directly in the table below:")
-                    
-                    if medications:
-                        med_records = []
-                        for m in medications:
-                            med_records.append({
-                                "Medicine Name": m.get("medicine_name", ""),
-                                "Strength": m.get("strength", ""),
-                                "Dosage Form": m.get("dosage_form", ""),
-                                "Frequency": m.get("frequency", ""),
-                                "Instructions": m.get("instructions", ""),
-                                "Duration": m.get("duration", ""),
-                                "Quantity": m.get("quantity", ""),
-                                "Uncertainty": m.get("uncertainty", "Low"),
-                                "Original Transcription": m.get("original_transcription", "")
-                            })
-                        med_df = pd.DataFrame(med_records)
-                    else:
-                        med_df = pd.DataFrame(columns=[
-                            "Medicine Name", "Strength", "Dosage Form", "Frequency",
-                            "Instructions", "Duration", "Quantity", "Uncertainty", "Original Transcription"
-                        ])
+                    with tab_lab_params:
+                        st.caption("Inspect and calibrate extracted laboratory tests. You can edit cells directly in the table below:")
+                        lab_params = data.get("laboratory_parameters", [])
+                        if lab_params:
+                            lab_records = []
+                            for lp in lab_params:
+                                lab_records.append({
+                                    "test_name": lp.get("test_name", ""),
+                                    "category": lp.get("category", "General"),
+                                    "value": str(lp.get("value", "")),
+                                    "unit": lp.get("unit", ""),
+                                    "reference_range": lp.get("reference_range", ""),
+                                    "status": lp.get("status", "Unable to Determine"),
+                                    "uncertainty": lp.get("uncertainty", "Low"),
+                                    "original_transcription": lp.get("original_transcription", "")
+                                })
+                            lab_df = pd.DataFrame(lab_records)
+                        else:
+                            lab_df = pd.DataFrame(columns=[
+                                "test_name", "category", "value", "unit", "reference_range",
+                                "status", "uncertainty", "original_transcription"
+                            ])
 
-                    edited_med_df = st.data_editor(
-                        med_df,
-                        num_rows="dynamic",
-                        use_container_width=True,
-                        key="gemini_med_editor"
-                    )
+                        edited_lab_df = st.data_editor(
+                            lab_df,
+                            num_rows="dynamic",
+                            use_container_width=True,
+                            key="gemini_lab_editor"
+                        )
 
-                    st.write("")
-                    col_b1, col_b2 = st.columns(2)
-                    with col_b1:
-                        if st.button("✅ Confirm Extraction & Commit to Workspace", type="primary", use_container_width=True):
-                            st.session_state.raw_text = raw_extracted_text
-                            st.session_state.ocr_method = f"Gemini Vision ({model_used})"
-                            st.session_state.prescription_data = {
-                                "doc_data": data,
-                                "confirmed_medications": edited_med_df.to_dict(orient="records")
-                            }
-                            st.session_state.results = edited_med_df
-                            st.success(f"Confirmed! {len(edited_med_df)} medication rows verified and committed to active workspace.")
+                        st.write("")
+                        col_lb1, col_lb2 = st.columns(2)
+                        with col_lb1:
+                            if st.button("✅ Confirm Lab Extraction & Commit to Workspace", type="primary", use_container_width=True):
+                                validated_lab = validate_results(edited_lab_df.copy())
+                                st.session_state.raw_text = raw_extracted_text
+                                st.session_state.ocr_method = f"Gemini Vision ({model_used})"
+                                st.session_state.results = validated_lab
+                                st.session_state.filename = doc_source_name or "handwritten_lab_report"
+                                st.session_state.report_id = None
+                                st.success(f"Confirmed! {len(validated_lab)} laboratory parameters verified and committed to active workspace.")
 
-                    with col_b2:
-                        if st.button("💾 Save Confirmed Prescription to Database", use_container_width=True):
-                            save_df = edited_med_df if not edited_med_df.empty else pd.DataFrame([{"Prescription": doc_type}])
-                            rid = save_report(
-                                st.session_state.filename or "handwritten_prescription",
-                                raw_extracted_text,
-                                save_df
-                            )
-                            st.session_state.report_id = rid
-                            st.success(f"Prescription successfully saved to database as Record #{rid}!")
+                        with col_lb2:
+                            if st.button("💾 Save Verified Lab Report to Database", use_container_width=True):
+                                validated_lab = validate_results(edited_lab_df.copy())
+                                rid = save_report(
+                                    st.session_state.filename or "handwritten_lab_report",
+                                    raw_extracted_text,
+                                    validated_lab
+                                )
+                                st.session_state.report_id = rid
+                                st.success(f"Lab Report successfully saved to database as Record #{rid}!")
 
-                with tab_fulltext:
-                    st.caption("Complete transcription extracted by Gemini Multimodal Vision API:")
-                    edited_raw_text = st.text_area(
-                        "Extracted Document Text:",
-                        value=raw_extracted_text,
-                        height=220,
-                        key="gemini_text_editor"
-                    )
+                    with tab_fulltext:
+                        st.caption("Complete transcription extracted by Gemini Multimodal Vision API:")
+                        st.text_area("Extracted Document Text:", value=raw_extracted_text, height=220, key="gemini_text_editor")
 
-                with tab_json:
-                    st.caption("Standardized JSON payload returned by Gemini Multimodal Vision:")
-                    st.json(data)
+                    with tab_json:
+                        st.caption("Standardized JSON payload returned by Gemini Multimodal Vision:")
+                        st.json(data)
+
+                # =============================================================
+                # VIEW B: MEDICAL PRESCRIPTION REGIMEN
+                # =============================================================
+                else:
+                    tab_regimen, tab_fulltext, tab_json = st.tabs([
+                        "💊 Structured Medication Regimen",
+                        "📝 AI-Extracted Full Text",
+                        "{ } Raw JSON Response"
+                    ])
+
+                    with tab_regimen:
+                        st.caption("Inspect and calibrate extracted medications. You can edit cells directly in the table below:")
+                        medications = data.get("medications", [])
+                        if medications:
+                            med_records = []
+                            for m in medications:
+                                med_records.append({
+                                    "Medicine Name": m.get("medicine_name", ""),
+                                    "Strength": m.get("strength", ""),
+                                    "Dosage Form": m.get("dosage_form", ""),
+                                    "Frequency": m.get("frequency", ""),
+                                    "Instructions": m.get("instructions", ""),
+                                    "Duration": m.get("duration", ""),
+                                    "Quantity": m.get("quantity", ""),
+                                    "Uncertainty": m.get("uncertainty", "Low"),
+                                    "Original Transcription": m.get("original_transcription", "")
+                                })
+                            med_df = pd.DataFrame(med_records)
+                        else:
+                            med_df = pd.DataFrame(columns=[
+                                "Medicine Name", "Strength", "Dosage Form", "Frequency",
+                                "Instructions", "Duration", "Quantity", "Uncertainty", "Original Transcription"
+                            ])
+
+                        edited_med_df = st.data_editor(
+                            med_df,
+                            num_rows="dynamic",
+                            use_container_width=True,
+                            key="gemini_med_editor"
+                        )
+
+                        st.write("")
+                        col_b1, col_b2 = st.columns(2)
+                        with col_b1:
+                            if st.button("✅ Confirm Extraction & Commit to Workspace", type="primary", use_container_width=True):
+                                st.session_state.raw_text = raw_extracted_text
+                                st.session_state.ocr_method = f"Gemini Vision ({model_used})"
+                                st.session_state.prescription_data = {
+                                    "doc_data": data,
+                                    "confirmed_medications": edited_med_df.to_dict(orient="records")
+                                }
+                                st.session_state.results = edited_med_df
+                                st.success(f"Confirmed! {len(edited_med_df)} medication rows verified and committed to active workspace.")
+
+                        with col_b2:
+                            if st.button("💾 Save Confirmed Prescription to Database", use_container_width=True):
+                                save_df = edited_med_df if not edited_med_df.empty else pd.DataFrame([{"Prescription": doc_type}])
+                                rid = save_report(
+                                    st.session_state.filename or "handwritten_prescription",
+                                    raw_extracted_text,
+                                    save_df
+                                )
+                                st.session_state.report_id = rid
+                                st.success(f"Prescription successfully saved to database as Record #{rid}!")
+
+                    with tab_fulltext:
+                        st.caption("Complete transcription extracted by Gemini Multimodal Vision API:")
+                        st.text_area("Extracted Document Text:", value=raw_extracted_text, height=220, key="gemini_text_editor")
+
+                    with tab_json:
+                        st.caption("Standardized JSON payload returned by Gemini Multimodal Vision:")
+                        st.json(data)
 
         else:
             st.markdown("""
