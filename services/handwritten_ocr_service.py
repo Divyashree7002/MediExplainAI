@@ -28,6 +28,7 @@ _TROCR_STATUS = "Not initialized"
 
 # EasyOCR Cache
 _EASYOCR_READER = None
+_EASYOCR_ATTEMPTED = False
 
 def get_trocr_pipeline() -> Tuple[bool, Any, Any, str]:
     """
@@ -37,8 +38,8 @@ def get_trocr_pipeline() -> Tuple[bool, Any, Any, str]:
     """
     global _TROCR_PROCESSOR, _TROCR_MODEL, _TROCR_ATTEMPTED, _TROCR_AVAILABLE, _TROCR_STATUS
 
-    if _TROCR_AVAILABLE and _TROCR_PROCESSOR is not None and _TROCR_MODEL is not None:
-        return True, _TROCR_PROCESSOR, _TROCR_MODEL, _TROCR_STATUS
+    if _TROCR_ATTEMPTED:
+        return _TROCR_AVAILABLE, _TROCR_PROCESSOR, _TROCR_MODEL, _TROCR_STATUS
 
     _TROCR_ATTEMPTED = True
     try:
@@ -59,14 +60,17 @@ def get_trocr_pipeline() -> Tuple[bool, Any, Any, str]:
 
 def get_easyocr_reader():
     """Lazy loader for EasyOCR reader fallback."""
-    global _EASYOCR_READER
-    if _EASYOCR_READER is not None:
+    global _EASYOCR_READER, _EASYOCR_ATTEMPTED
+    if _EASYOCR_ATTEMPTED:
         return _EASYOCR_READER
+    _EASYOCR_ATTEMPTED = True
     try:
+        import torch
         import easyocr
         _EASYOCR_READER = easyocr.Reader(['en'], gpu=False)
         return _EASYOCR_READER
     except Exception:
+        _EASYOCR_READER = None
         return None
 
 def extract_with_gemini_vision(pil_img: Image.Image) -> Optional[str]:

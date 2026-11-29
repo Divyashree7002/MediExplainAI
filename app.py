@@ -751,11 +751,17 @@ elif page == "Upload & OCR":
                     <div style="font-weight: 700; color:#0f2942; font-size:0.92rem;">📄 {uploaded_file.name}</div>
                     <div style="color: #64748b; font-size: 0.8rem;">Size: {uploaded_file.size/1024:.1f} KB · Format: {uploaded_file.type}</div>
                 </div>
-                <span class="badge-normal">Ready for OCR</span>
+                <span class="badge-normal">Ready for Extraction</span>
             </div>
             """, unsafe_allow_html=True)
 
-            if st.button("⚡ Extract Laboratory Data with OCR", type="primary", use_container_width=True):
+            btn_col1, btn_col2 = st.columns(2)
+            with btn_col1:
+                run_ocr = st.button("⚡ Extract with Local OCR", type="primary", use_container_width=True)
+            with btn_col2:
+                run_gemini_vision = st.button("🤖 Extract with Gemini AI Vision", use_container_width=True)
+
+            if run_ocr:
                 with st.spinner("Executing document deskew, contrast filter, and text recognition..."):
                     try:
                         raw_content, method = extract_report(uploaded_file.getvalue(), uploaded_file.name)
@@ -769,10 +775,47 @@ elif page == "Upload & OCR":
                         if len(validated_df) > 0:
                             st.success(f"Successfully processed with {method}! Identified {len(validated_df)} parameters.")
                         else:
-                            st.warning(f"OCR processed with {method}. Extracted raw document text, but no standard tabular parameters were automatically matched. You can inspect the extracted text below and add parameters in the table.")
+                            st.warning(f"OCR extracted {len(raw_content)} characters with {method}, but no standard tabular parameters were automatically matched. You can inspect the text below, or use 'Extract with Gemini AI Vision' for complex or handwritten reports.")
                         st.rerun()
                     except Exception as ex:
                         st.error(f"OCR Pipeline Error: {ex}")
+
+            if run_gemini_vision:
+                with st.spinner("Analyzing document with Gemini Multimodal Vision..."):
+                    try:
+                        imgs = convert_upload_to_images(uploaded_file.getvalue(), uploaded_file.name)
+                        if not imgs:
+                            st.error("Could not render image from the uploaded file.")
+                        else:
+                            curr_lang = st.session_state.get("selected_language", "English")
+                            api_key = get_gemini_api_key()
+                            res = analyze_handwritten_lab_report_with_gemini(imgs[0], api_key=api_key, language=curr_lang)
+                            params = res.get("laboratory_parameters", [])
+                            rows = []
+                            for p in params:
+                                rows.append({
+                                    "test_name": p.get("test_name", ""),
+                                    "category": p.get("category", "General"),
+                                    "value": str(p.get("value", "")),
+                                    "unit": p.get("unit", "") if p.get("unit") != "[None]" else "",
+                                    "reference_range": p.get("reference_range", "") if p.get("reference_range") != "[None]" else "",
+                                    "status": p.get("status", "Normal"),
+                                    "confidence": 0.95
+                                })
+                            df = pd.DataFrame(rows)
+                            validated_df = validate_results(df)
+                            st.session_state.results = validated_df
+                            st.session_state.raw_text = res.get("extracted_text", "")
+                            st.session_state.filename = uploaded_file.name
+                            st.session_state.ocr_method = "Gemini Multimodal Vision"
+                            st.session_state.report_id = None
+                            if len(validated_df) > 0:
+                                st.success(f"Gemini Vision successfully extracted {len(validated_df)} laboratory parameters!")
+                            else:
+                                st.info("Gemini Vision transcribed document text. You can review the raw text below and add parameters.")
+                            st.rerun()
+                    except Exception as ex_gem:
+                        st.error(f"Gemini Vision Error: {ex_gem}")
 
         st.markdown('</div>', unsafe_allow_html=True)
 
@@ -794,6 +837,21 @@ elif page == "Upload & OCR":
                 st.session_state.report_id = None
                 st.success("Sample Report loaded!")
                 st.rerun()
+
+        sample_hw_path = ROOT / "sample_reports" / "Hand written report.jpg"
+        if sample_hw_path.exists() and st.button("✍️ Load Sample Handwritten Lab Report", use_container_width=True):
+            with open(sample_hw_path, "rb") as f:
+                img_bytes = f.read()
+            raw_content, method = extract_report(img_bytes, "Hand written report.jpg")
+            parsed_df = parse_lab_results(raw_content)
+            validated_df = validate_results(parsed_df)
+            st.session_state.raw_text = raw_content
+            st.session_state.filename = "Hand written report.jpg"
+            st.session_state.ocr_method = method
+            st.session_state.results = validated_df
+            st.session_state.report_id = None
+            st.success("Handwritten Report loaded!")
+            st.rerun()
         st.markdown('</div>', unsafe_allow_html=True)
 
     # Show Raw Extracted Text Expander
