@@ -95,7 +95,14 @@ def extract_with_gemini_vision(pil_img: Image.Image) -> Optional[str]:
             "If a word or number is partially faded or ambiguous, write [Unclear] rather than guessing. "
             "Do not invent medical facts, do not fabricate dosages, and do not add clinical commentary."
         )
-        for model_id in ["gemini-1.5-flash", "gemini-2.0-flash", "gemini-1.5-pro"]:
+        models_to_try = [
+            os.getenv("GEMINI_MODEL", "").strip(),
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
+            "gemini-3.8-flash"
+        ]
+        models_to_try = [m for m in models_to_try if m]
+        for model_id in models_to_try:
             try:
                 response = client.models.generate_content(
                     model=model_id,

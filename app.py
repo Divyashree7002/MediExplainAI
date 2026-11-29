@@ -772,6 +772,7 @@ elif page == "Upload & OCR":
                         validated_df = validate_results(parsed_df)
                         st.session_state.results = validated_df
                         st.session_state.report_id = None
+                        st.session_state.explanation = None
                         if len(validated_df) > 0:
                             st.success(f"Successfully processed with {method}! Identified {len(validated_df)} parameters.")
                         else:
@@ -790,30 +791,36 @@ elif page == "Upload & OCR":
                             curr_lang = st.session_state.get("selected_language", "English")
                             api_key = get_gemini_api_key()
                             res = analyze_handwritten_lab_report_with_gemini(imgs[0], api_key=api_key, language=curr_lang)
-                            params = res.get("laboratory_parameters", [])
-                            rows = []
-                            for p in params:
-                                rows.append({
-                                    "test_name": p.get("test_name", ""),
-                                    "category": p.get("category", "General"),
-                                    "value": str(p.get("value", "")),
-                                    "unit": p.get("unit", "") if p.get("unit") != "[None]" else "",
-                                    "reference_range": p.get("reference_range", "") if p.get("reference_range") != "[None]" else "",
-                                    "status": p.get("status", "Normal"),
-                                    "confidence": 0.95
-                                })
-                            df = pd.DataFrame(rows)
-                            validated_df = validate_results(df)
-                            st.session_state.results = validated_df
-                            st.session_state.raw_text = res.get("extracted_text", "")
-                            st.session_state.filename = uploaded_file.name
-                            st.session_state.ocr_method = "Gemini Multimodal Vision"
-                            st.session_state.report_id = None
-                            if len(validated_df) > 0:
-                                st.success(f"Gemini Vision successfully extracted {len(validated_df)} laboratory parameters!")
+                            if not res.get("success"):
+                                err_details = res.get("details") or res.get("message") or "Unknown error"
+                                st.error(f"Gemini Vision Error: {err_details}")
                             else:
-                                st.info("Gemini Vision transcribed document text. You can review the raw text below and add parameters.")
-                            st.rerun()
+                                data_payload = res.get("data", {})
+                                params = data_payload.get("laboratory_parameters", [])
+                                rows = []
+                                for p in params:
+                                    rows.append({
+                                        "test_name": p.get("test_name", ""),
+                                        "category": p.get("category", "General"),
+                                        "value": str(p.get("value", "")),
+                                        "unit": p.get("unit", "") if p.get("unit") != "[None]" else "",
+                                        "reference_range": p.get("reference_range", "") if p.get("reference_range") != "[None]" else "",
+                                        "status": p.get("status", "Normal"),
+                                        "confidence": "High (Gemini Vision)"
+                                    })
+                                df = pd.DataFrame(rows)
+                                validated_df = validate_results(df)
+                                st.session_state.results = validated_df
+                                st.session_state.raw_text = data_payload.get("extracted_text", "")
+                                st.session_state.filename = uploaded_file.name
+                                st.session_state.ocr_method = res.get("model_used", "Google Gemini Vision")
+                                st.session_state.report_id = None
+                                st.session_state.explanation = None
+                                if len(validated_df) > 0:
+                                    st.success(f"Gemini Vision successfully extracted {len(validated_df)} laboratory parameters!")
+                                else:
+                                    st.info("Gemini Vision transcribed document text. You can review the raw text below and add parameters.")
+                                st.rerun()
                     except Exception as ex_gem:
                         st.error(f"Gemini Vision Error: {ex_gem}")
 

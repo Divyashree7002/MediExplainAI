@@ -192,6 +192,19 @@ You must respond with a single, valid JSON object matching this exact schema:
 # GEMINI VISION CALL ENGINE
 # =============================================================================
 
+def _sanitize_error(err_text: Any, key: Optional[str] = None) -> str:
+    """Sanitizes error messages to ensure API keys are never exposed in UI or logs."""
+    if not err_text:
+        return ""
+    s = str(err_text)
+    if key and len(key) > 6:
+        s = s.replace(key, "[PROTECTED_KEY]")
+    s = re.sub(r"key=[A-Za-z0-9_\-\.]{8,}", "key=[PROTECTED_KEY]", s)
+    s = re.sub(r"AIza[0-9A-Za-z-_]{35}", "[PROTECTED_KEY]", s)
+    s = re.sub(r"AQ\.[A-Za-z0-9_\-\.]{20,}", "[PROTECTED_KEY]", s)
+    return s
+
+
 def _call_gemini_vision(
     pil_img: Image.Image,
     system_prompt: str,
@@ -241,15 +254,13 @@ def _call_gemini_vision(
 
         client = genai.Client(api_key=key)
 
-        # Candidate models list with active fallbacks
+        # Active supported models with fast multimodal vision support
         env_model = os.getenv("GEMINI_MODEL", "").strip()
         models_to_try = [
             env_model,
-            "gemini-2.5-flash",
-            "gemini-2.0-flash",
-            "gemini-1.5-flash",
-            "gemini-1.5-pro",
-            "gemini-2.5-pro"
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
+            "gemini-3.8-flash"
         ]
         # Deduplicate while preserving order
         seen = set()
@@ -318,51 +329,53 @@ The user's preferred language is: {lang_native} ({target_lang}).
                         }
                     }
             except Exception as model_err:
-                err_str = str(model_err)
+                err_str = _sanitize_error(model_err, key)
                 attempt_logs.append({"model": model_name, "error": err_str})
-                last_error = model_err
+                last_error = err_str
                 continue
 
         # If all tried models failed
+        clean_last_err = _sanitize_error(last_error, key)
         return {
             "success": False,
             "error_type": "API_CALL_FAILED",
             "request_executed": True,
             "image_attached": True,
             "image_metadata": img_info,
-            "api_status": f"Failed ({type(last_error).__name__})",
-            "message": f"Gemini API call failed across attempted vision models ({', '.join(model_list)}).",
-            "details": str(last_error),
+            "api_status": "Failed",
+            "message": f"Gemini API call could not complete across attempted vision models ({', '.join(model_list)}).",
+            "details": clean_last_err,
             "diagnostics": {
                 "selected_model": model_list[0] if model_list else "None",
                 "request_executed": True,
                 "image_attached": True,
                 "image_dimensions": img_info["dimensions"],
-                "api_status": f"Error: {type(last_error).__name__}",
+                "api_status": "API Error",
                 "raw_response": None,
-                "error": str(last_error),
+                "error": clean_last_err,
                 "attempts": attempt_logs
             }
         }
 
     except Exception as e:
+        clean_e = _sanitize_error(e, key)
         return {
             "success": False,
             "error_type": "CLIENT_INIT_FAILED",
             "request_executed": False,
             "image_attached": img_info["attached"],
             "image_metadata": img_info,
-            "api_status": f"Init Failed ({type(e).__name__})",
-            "message": f"Failed to initialize Gemini Vision client: {e}",
-            "details": str(e),
+            "api_status": "Init Failed",
+            "message": f"Failed to initialize Gemini Vision client: {clean_e}",
+            "details": clean_e,
             "diagnostics": {
                 "selected_model": "None (Client Init Error)",
                 "request_executed": False,
                 "image_attached": img_info["attached"],
                 "image_dimensions": img_info["dimensions"],
-                "api_status": f"Init Error: {e}",
+                "api_status": f"Init Error: {clean_e}",
                 "raw_response": None,
-                "error": str(e),
+                "error": clean_e,
                 "attempts": []
             }
         }

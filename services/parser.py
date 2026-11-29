@@ -174,15 +174,33 @@ def parse_lab_results(text: str) -> pd.DataFrame:
     # =========================================================================
     # Strategy 2: Single-line patterns
     # =========================================================================
+    STATUS_TOKENS = {
+        "high", "low", "normal", "abnormal", "critical", "borderline",
+        "h", "l", "pos", "neg", "positive", "negative", "reactive", "non-reactive", "nonreactive"
+    }
+
     for line in raw_lines:
         line_clean = re.sub(r"\s+", " ", line).strip()
         if len(line_clean) < 4 or is_header_line(line_clean):
             continue
 
+        # Strip leading numbers or bullets (e.g., "1. ", "02) ", "* ")
+        line_clean = re.sub(r"^[\d]+[\.\)\-]\s*", "", line_clean)
+        line_clean = re.sub(r"^[\*\•\-\–\—\>\#]\s*", "", line_clean).strip()
+        if not line_clean:
+            continue
+
+        # Check and strip trailing status token (e.g. "Normal", "High", "Low")
+        tokens = line_clean.split()
+        if len(tokens) >= 4 and tokens[-1].lower() in STATUS_TOKENS:
+            clean_core = " ".join(tokens[:-1])
+        else:
+            clean_core = line_clean
+
         # Pattern 2A: Colon-separated e.g. "Test Name : Value Unit (Range)" or "Test: Value (Range)"
         m_colon = re.match(
-            r"^([A-Za-z][A-Za-z0-9 ()/%.,+-]{1,55}?)\s*[:]\s*([<>]?=?\s*-?\d+(?:,\d+)*(?:\.\d+)?|[A-Za-z\-]+)\s*([A-Za-zµμ/%^0-9.]+)?\s*(?:\((.*?)\)|\[(.*?)\])?$",
-            line_clean,
+            r"^([A-Za-z][A-Za-z0-9 ()/%.,+-]{1,55}?)\s*[:]\s*([<>]?=?\s*-?\d+(?:,\d+)*(?:\.\d+)?|[A-Za-z\-]+)\s*([A-Za-zµμ/%^0-9./-]+)?\s*(?:\((.*?)\)|\[(.*?)\])?$",
+            clean_core,
             re.I
         )
         if m_colon and is_lab_value(m_colon.group(2)):
@@ -196,10 +214,10 @@ def parse_lab_results(text: str) -> pd.DataFrame:
             )
             continue
 
-        # Pattern 2B: 4-column single-line "Test  Value  Unit  Range"
+        # Pattern 2B: Full 4-column single-line "Test Value Unit Range"
         m_4col = re.match(
-            r"^([A-Za-z][A-Za-z0-9 ()/%.,+-]{1,50}?)\s+([<>]?=?\s*-?\d+(?:,\d+)*(?:\.\d+)?|[A-Za-z\-]+)\s+([A-Za-zµμ/%^0-9.]+)?\s+((?:[<>]?=?\s*)?-?\d+(?:,\d+)*(?:\.\d+)?\s*(?:-|to|–|—)\s*-?\d+(?:,\d+)*(?:\.\d+)?|[<>]?=?\s*-?\d+(?:,\d+)*(?:\.\d+)?|[A-Za-z\-]+)$",
-            line_clean,
+            r"^([A-Za-z][A-Za-z0-9 ()/%.,+—–-]{1,55}?)\s*[:]?\s+([<>]?=?\s*-?\d+(?:,\d+)*(?:\.\d+)?|[A-Za-z\-]+)\s*([A-Za-zµμ/%^0-9./-]+)?\s+(?:[\(\[]\s*)?((?:[<>]?=?\s*)?-?\d+(?:,\d+)*(?:\.\d+)?\s*(?:-|to|–|—)\s*-?\d+(?:,\d+)*(?:\.\d+)?|[<>]?=?\s*-?\d+(?:,\d+)*(?:\.\d+)?|[A-Za-z\-]+)(?:\s*[\)\]])?$",
+            clean_core,
             re.I
         )
         if m_4col and is_lab_value(m_4col.group(2)) and is_lab_range(m_4col.group(4)):
@@ -212,10 +230,20 @@ def parse_lab_results(text: str) -> pd.DataFrame:
             )
             continue
 
-        # Pattern 2C: 3-column qualitative "Test Value Range" e.g. "HIV 1&2 Antibody Non-Reactive Non-Reactive"
+        # Pattern 2C: Tabular delimiter split (2+ spaces, tabs, or pipe symbols)
+        parts = [p.strip() for p in re.split(r"\s{2,}|\t|\|", clean_core) if p.strip()]
+        if len(parts) >= 3 and is_lab_value(parts[1]):
+            t_name = parts[0]
+            val = parts[1]
+            unit = parts[2] if len(parts) > 3 else (parts[2] if not is_lab_range(parts[2]) else "")
+            ref = parts[-1] if len(parts) > 3 or is_lab_range(parts[-1]) else ""
+            add_row(t_name, val, unit, ref, "Medium (Tabular)")
+            continue
+
+        # Pattern 2D: Qualitative "Test Value Range" e.g. "HIV 1&2 Antibody Non-Reactive Non-Reactive"
         m_qual = re.match(
             r"^([A-Za-z][A-Za-z0-9 ()/%.,+-]{1,50}?)\s+([A-Za-z\-]+)\s+([A-Za-z\-]+)$",
-            line_clean,
+            clean_core,
             re.I
         )
         if m_qual and is_lab_value(m_qual.group(2)) and is_lab_range(m_qual.group(3)):
@@ -228,20 +256,10 @@ def parse_lab_results(text: str) -> pd.DataFrame:
             )
             continue
 
-        # Pattern 2D: Tabular delimiter split (2+ spaces, tabs, or pipe symbols)
-        parts = [p.strip() for p in re.split(r"\s{2,}|\t|\|", line_clean) if p.strip()]
-        if len(parts) >= 3 and is_lab_value(parts[1]):
-            t_name = parts[0]
-            val = parts[1]
-            unit = parts[2] if len(parts) > 3 else (parts[2] if not is_lab_range(parts[2]) else "")
-            ref = parts[-1] if len(parts) > 3 or is_lab_range(parts[-1]) else ""
-            add_row(t_name, val, unit, ref, "Medium (Tabular)")
-            continue
-
-        # Pattern 2E: Fallback 3-token / 2-token line e.g. "Hemoglobin 14.2 g/dL" or "Cholesterol 220"
+        # Pattern 2E: Fallback 3-token / 2-token line e.g. "Hemoglobin 14.2 g/dL"
         m_fallback = re.match(
-            r"^([A-Za-z][A-Za-z0-9 ()/%.,+-]{2,45}?)\s+([<>]?=?\s*-?\d+(?:,\d+)*(?:\.\d+)?)\s*([A-Za-zµμ/%^0-9.]+)?$",
-            line_clean,
+            r"^([A-Za-z][A-Za-z0-9 ()/%.,+-]{2,45}?)\s+([<>]?=?\s*-?\d+(?:,\d+)*(?:\.\d+)?)\s*([A-Za-zµμ/%^0-9./-]+)?$",
+            clean_core,
             re.I
         )
         if m_fallback:
